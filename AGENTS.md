@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 ## What this is
 
 A Windows 10/11 tray utility: press a hotkey, drag a rectangle on screen, and the text
