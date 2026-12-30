@@ -1,4 +1,5 @@
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace SelectAndRead;
 
@@ -77,24 +78,31 @@ internal static class ScreenCapture
     }
 
     /// <summary>
-    /// Cheap uniform-colour test on a sampled grid. Protected/DRM surfaces capture as
-    /// solid black (SPEC 3.1), and reporting "capture failed" for that is far more
-    /// diagnostic than the "no text found" the OCR stage would otherwise produce.
+    /// Only a genuinely uniform crop is blank (SPEC 3.1). A sampling grid can land in
+    /// the spaces between letters on every line of a perfectly readable paragraph.
     /// </summary>
     internal static bool LooksBlank(Bitmap bmp)
     {
-        const int steps = 8;
-        var first = bmp.GetPixel(0, 0);
-
-        for (var yi = 0; yi < steps; yi++)
+        var row = new int[bmp.Width];
+        var data = bmp.LockBits(new Rectangle(Point.Empty, bmp.Size),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        try
         {
-            var y = Math.Min(bmp.Height - 1, yi * bmp.Height / steps);
-            for (var xi = 0; xi < steps; xi++)
+            // BitBlt leaves the high byte undefined. Compare only RGB, and honour the
+            // signed stride rather than assuming tightly packed, top-down scan lines.
+            const int rgb = 0x00FFFFFF;
+            var first = Marshal.ReadInt32(data.Scan0) & rgb;
+            for (var y = 0; y < data.Height; y++)
             {
-                var x = Math.Min(bmp.Width - 1, xi * bmp.Width / steps);
-                if (bmp.GetPixel(x, y) != first) return false;
+                Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, row.Length);
+                foreach (var pixel in row)
+                    if ((pixel & rgb) != first) return false;
             }
+            return true;
         }
-        return true;
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
     }
 }

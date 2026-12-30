@@ -70,12 +70,10 @@ internal sealed class SpeechService : ISpeechEngine
     private const int PollIntervalMs = 50;
 
     /// <summary>
-    /// How long synthesis will wait for the boundary track to be published before giving up
-    /// and speaking without one. Bounded rather than open-ended on purpose: the highlight is
-    /// an addition, and delaying the audio for it would trade the app's core promise for a
-    /// secondary one (SPEC 7.4).
+    /// Look for delayed word metadata during playback, never holding up the audio. Stop
+    /// polling after two seconds so a voice with no boundaries incurs no ongoing work.
     /// </summary>
-    private const int TrackWaitMs = 250;
+    private const int TrackWaitMs = 2000;
 
     private readonly SpeechSynthesizer _synthesizer = new();
     private readonly MediaPlayer _player = new();
@@ -92,6 +90,10 @@ internal sealed class SpeechService : ISpeechEngine
 
     public event Action<WordCue?>? WordSpoken;
 
+    // --speak distinguishes missing timing data from a player that never advances.
+    internal int WordCueCount => _cues.Count;
+    internal string VoiceName => _synthesizer.Voice.DisplayName;
+
     internal SpeechService()
     {
         // Without this the synthesiser publishes no boundary track at all, so there is
@@ -99,6 +101,9 @@ internal sealed class SpeechService : ISpeechEngine
         // here rather than per-utterance: it costs nothing when no one is watching, and
         // tying it to the setting would mean re-synthesising to turn the mark back on.
         _synthesizer.Options.IncludeWordBoundaryMetadata = true;
+        // Request only words so we do not need an English track label to tell them
+        // apart from sentences. --markers deliberately requests both for comparison.
+        _synthesizer.Options.IncludeSentenceBoundaryMetadata = false;
 
         // Lets the OS duck other audio appropriately for speech.
         _player.AudioCategory = MediaPlayerAudioCategory.Speech;
@@ -149,10 +154,11 @@ internal sealed class SpeechService : ISpeechEngine
         Stop();
 
         var previous = _cts;
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var current = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _cts = current;
         previous?.Dispose();
 
-        var token = _cts.Token;
+        var token = current.Token;
 
         var stream = await _synthesizer.SynthesizeTextToStreamAsync(text).AsTask(token);
         token.ThrowIfCancellationRequested();
@@ -165,26 +171,29 @@ internal sealed class SpeechService : ISpeechEngine
         // The boundary cues hang off a playback item, not off the source, so the player is
         // given the item even when nothing is listening for them.
         var item = new MediaPlaybackItem(_currentSource);
-        _cues = await WordCuesAsync(_currentSource, item, token);
-        _lastReported = -1;
-
-        _player.Source = item;
-        IsSpeaking = true;
-        _player.Play();
-
-        StartTracking();
-
         try
         {
-            using (token.Register(() => finished.TrySetCanceled()))
-            {
-                await finished.Task;
-            }
+            using var registration = token.Register(() => finished.TrySetCanceled());
+            _player.Source = item;
+            IsSpeaking = true;
+            _player.Play();
+
+            // Play opens the source. If cues arrive late, start at the current playback
+            // position rather than losing the mark for the rest of the reading.
+            var cues = await WordCuesAsync(item, finished.Task, token);
+            token.ThrowIfCancellationRequested();
+            _cues = cues;
+            if (!finished.Task.IsCompleted && cues.Count > 0) StartTracking();
+            await finished.Task;
         }
         finally
         {
-            StopTracking();
-            ReleaseSource();
+            // Stop may have handed the player to a new reading while we awaited metadata.
+            if (ReferenceEquals(_cts, current))
+            {
+                StopTracking();
+                ReleaseSource();
+            }
         }
     }
 
@@ -200,39 +209,32 @@ internal sealed class SpeechService : ISpeechEngine
     /// is a working reading.
     /// </summary>
     private static async Task<IReadOnlyList<WordCue>> WordCuesAsync(
-        MediaSource source, MediaPlaybackItem item, CancellationToken cancellationToken)
+        MediaPlaybackItem item, Task finished, CancellationToken cancellationToken)
     {
         try
         {
-            await source.OpenAsync().AsTask(cancellationToken);
-
-            for (var waited = 0; item.TimedMetadataTracks.Count == 0 && waited < TrackWaitMs;
-                 waited += PollIntervalMs)
+            for (var waited = 0; waited < TrackWaitMs && !finished.IsCompleted; waited += PollIntervalMs)
             {
-                await Task.Delay(PollIntervalMs, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                // An empty track is not a cue table. Wait for usable offsets, not just
+                // for the first track to appear in the asynchronously populated list.
+                var cues = item.TimedMetadataTracks
+                    .Where(track => track.TimedMetadataKind == TimedMetadataKind.Speech)
+                    .SelectMany(track => track.Cues.OfType<SpeechCue>())
+                    .Where(cue => cue.StartPositionInInput is not null)
+                    .Select(cue => new WordCue(
+                        cue.StartTime,
+                        cue.StartPositionInInput!.Value,
+                        cue.EndPositionInInput ?? cue.StartPositionInInput!.Value))
+                    .OrderBy(cue => cue.Start)
+                    .ToList();
+                if (cues.Count > 0) return cues;
+
+                await Task.WhenAny(finished, Task.Delay(PollIntervalMs, cancellationToken));
             }
-
-            // Word and sentence boundaries arrive as two tracks of the same kind, so the
-            // label is the only thing separating them.
-            var track = item.TimedMetadataTracks.FirstOrDefault(
-                t => t.Label?.Contains("Word", StringComparison.OrdinalIgnoreCase) == true);
-
-            if (track is null) return [];
-
-            // EndPositionInInput is the index of the range's last character, not one past it.
-            // It is taken rather than assumed equal to the start because a cue routinely
-            // covers more than the one word - see WordCue.
-            return track.Cues
-                .OfType<SpeechCue>()
-                .Where(cue => cue.StartPositionInInput is not null)
-                .Select(cue => new WordCue(
-                    cue.StartTime,
-                    cue.StartPositionInInput!.Value,
-                    cue.EndPositionInInput ?? cue.StartPositionInInput!.Value))
-                .OrderBy(cue => cue.Start)
-                .ToList();
+            return [];
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -246,10 +248,9 @@ internal sealed class SpeechService : ISpeechEngine
     private void StartTracking()
     {
         StopTracking();
-        if (_cues.Count == 0) return;
-
+        _lastReported = -1;
         _tracker = new System.Threading.Timer(
-            _ => Track(), null, PollIntervalMs, PollIntervalMs);
+            _ => Track(), null, 0, PollIntervalMs);
     }
 
     private void StopTracking()

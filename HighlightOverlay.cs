@@ -153,13 +153,13 @@ internal sealed class HighlightOverlay : Form
         // Placed before being shown and again after, as SelectionOverlay does for the same
         // reason: making a Form visible applies its own cached bounds, which would put the
         // first word's mark somewhere else for a frame.
-        Place();
-
-        // WinForms has to agree that the window is visible. Showing it with SWP_SHOWWINDOW
-        // alone leaves Control.Visible false, and Invalidate on a control WinForms believes
-        // is hidden does nothing - so the mark would be a correctly placed, correctly sized,
-        // permanently unpainted window.
-        if (!Visible) Visible = true;
+        if (!Visible)
+        {
+            Place();
+            // SWP_SHOWWINDOW alone leaves WinForms believing the window is hidden,
+            // so Invalidate would do nothing.
+            Visible = true;
+        }
 
         Place();
         Invalidate();
@@ -201,10 +201,12 @@ internal sealed class HighlightOverlay : Form
     {
         var marked = Marked;
 
+        // TopMost alone joins the topmost group but does not keep us ahead of other
+        // windows in it. Raise on each word, never taking focus from the reader.
         Native.SetWindowPos(
-            Handle, IntPtr.Zero,
+            Handle, Native.HWND_TOPMOST,
             marked.X + _origin.X, marked.Y + _origin.Y, marked.Width, marked.Height,
-            Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+            Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)

@@ -212,7 +212,18 @@ Two further details, both learned the same way:
   fully transparent — `DrawImage` then paints nothing and the overlay renders solid black.
 - The mouse cursor is not included, which is the desired behaviour.
 
-### 3.1 Known limitation — protected content
+### 3.1 Blank detection and protected content
+
+The spoken “Capture failed.” is the tray's **uniform crop** check, not a failure reported
+by BitBlt, OCR or speech. The old 8×8 sample grid could miss every glyph: on Windows 11
+ARM64, cropping `windows-ui-text.png` at (23,82), width 960, reported blank at height 146
+but not 145 or 147. OCR found the same 39 words in all three. The outcome is deterministic
+for identical pixels and dimensions; a one-pixel change to a drag can change the samples.
+
+`LooksBlank` now inspects locked rows until the first different RGB pixel, ignoring the
+unused high byte. Only a uniform image reaches the end. `tests/vm/check-blank.ps1` runs
+those three crops and a solid black control through `--ocr-file`, which reports the tray's
+verdict but still runs OCR so a false positive is visible.
 
 DRM-protected surfaces (some browser video players, some streaming apps) capture as solid
 black. This is enforced by the OS and cannot be worked around with this capture method.
@@ -585,14 +596,15 @@ code signing is out of scope for v1.
 
 ### 12.2 Debug CLI modes
 
-`Program.cs` supports seven non-interactive modes so the risky logic can be exercised
+`Program.cs` supports debug modes so the risky logic can be exercised
 without the full interactive loop:
 
 | Mode | Behaviour |
 |---|---|
-| `--ocr-file <png>` | Print cleaned OCR text for an image to stdout |
+| `--ocr-file <png>` | Print cleaned OCR text to stdout and the blank check and scale to stderr |
 | `--read-file <png>` | Read an image via the cloud engine; report latency and token usage |
-| `--speak "<text>"` | Speak the text and exit |
+| `--speak "<text>"` | Speak locally; report configured voice, highlight setting, usable cues and observed transitions |
+| `--highlight-metrics [--desktop]` | Check mark placement and inversion; optionally measure visibility over a second topmost window |
 | `--read-local <png> [--overlay <x>,<y>]` | Run the whole local pipeline; log every word marked, and optionally draw the real mark on screen |
 | `--markers ["<text>"] [--play]` | Per voice, dump the word-boundary markers the synthesiser emits; non-zero if no voice emits any. `--play` also tracks playback position against them |
 | `--capture-to <png>` | Run the overlay, write the crop to disk, exit |
@@ -907,7 +919,7 @@ saved-password stores offer, and the right level for a tray utility.
 | Does `MediaStreamSource` stream PCM cleanly on ARM64? | **Open.** The highest-risk untested piece of §14.3; underruns or clicks would show up here first. |
 | Does resuming a paused `MediaStreamSource` pick up cleanly mid-stream? | **Open.** Pausing a live source is the one part of §2.5 with no local equivalent to fall back on. A gap, a click or a dropped chunk on resume shows up here; the local engine's seekable stream is not at risk in the same way. |
 | Does the word mark look right on screen? | **Resolved: yes.** Photographed during a live reading of `windows-ui-text.png` on Windows 11 ARM64 — the marked word inverts cleanly, lands on its own glyphs, and reads as a highlighter against both the fixture and the page behind it. All 58 words were marked. `tests/vm/drive-highlight.ps1` reproduces the shot; `--highlight-metrics` proves the pixels are the negative of their source without needing one. |
-| Does the boundary track ever take longer than 250 ms to publish? | **Open.** Measured as immediate on the fixtures, but the wait is a guess at the tail. If it is routinely exceeded the mark silently stops appearing rather than delaying audio, which is the right failure but a quiet one. |
+| Why might marks be missing on Windows 10? | **Open.** The Windows 11 fixtures produce cues. Late or missing cues and obscured marks can now be tested separately with `--speak` and `--highlight-metrics --desktop`. |
 | Do Windows' downloadable natural voices emit boundary cues? | **Open.** All five voices on the test VM do (§16.1), but they are the OneCore set; no *Natural* voice is installed there, and §7.2 already treats their availability as a runtime probe. |
 | Does a cloud reading survive being paused past the 60 s receive timeout? | **Open.** It should: the timeout caps silence *from the server*, and the socket finishes independently of playback, so a pause should not reach it. Untested (§13.4). |
 
@@ -934,8 +946,10 @@ synthesised stream, enabled by `SpeechSynthesizer.Options.IncludeWordBoundaryMet
 `<mark>` bookmarks and comes back empty for ordinary text however the options are set. The
 distinction cost a full probe cycle to find, which is why `--markers` reports both.
 
-Measured on Windows 11 ARM64, all five installed voices emit the track, as two tracks
-distinguished only by `Label` — `SpeechWord` and `SpeechSentence`.
+Measured on Windows 11 ARM64, all five installed voices emit two speech tracks when
+`--markers` requests both, distinguished by `Label` — `SpeechWord` and `SpeechSentence`.
+Actual playback explicitly requests words only and reads `SpeechCue`s from speech tracks,
+so it doesn't depend on the label containing the English string “Word”.
 
 Each cue carries the word's text *and* `StartPositionInInput`/`EndPositionInInput`, which are
 character offsets into the exact string handed to the synthesiser. **The offsets are what
@@ -1030,6 +1044,17 @@ two channels agree, then asks the window to print itself and compares the result
 pixel against the negative of what it was given. Printing rather than screenshotting is what
 lets it run in a session with no screen to photograph.
 
+Printing cannot detect occlusion. `--highlight-metrics --desktop` puts a second topmost
+window in the path of the next word and compares the actual desktop pixels. On Windows 11
+ARM64 the old `SWP_NOZORDER` placement passed the print test but **all 2,100 pixels** were
+obscured. Reasserting `HWND_TOPMOST` with `SWP_NOACTIVATE` on each word made all 2,100
+match without needing to take focus.
+
+This only controls ordering among ordinary desktop windows. During a live reading on
+Windows 11 build 26300, opening Start (`SearchHost` in the foreground) hid the overlapping
+mark until Start closed. Reasserting topmost did not put it above that shell surface.
+This is not evidence that a missing mark over an ordinary Windows 10 app has the same cause.
+
 Two things have to be true for any of it to appear, and each fails silently on its own.
 `IncludeWordBoundaryMetadata` must be set on the synthesiser or no track is published at
 all; and the mark's window handle must be created on the UI thread, because `InvokeRequired`
@@ -1049,9 +1074,12 @@ resume.
 Measured lag from a cue's own start time to the mark moving: 2–58 ms, mean 30 ms, against
 words lasting 150–400 ms.
 
-The boundary track is waited for only briefly (250 ms) before speaking without one. The mark
-is an addition, and delaying audio for it would trade the app's core promise for a secondary
-one (§7.4). A voice that publishes no boundaries reads normally, unmarked.
+Playback opens the source and starts without waiting for metadata. The old check waited up
+to 250 ms for *any track* before playback and could give up on a still-empty cue list. We
+now look for usable offsets every 50 ms during the first two seconds or until playback
+ends, whichever comes first. Late cues join at the current playback position. A voice that
+publishes no boundaries reads normally, unmarked. The Windows 11 Notepad fixture still
+produced all 58 marks; late publication on Windows 10 is a hypothesis, not a measurement.
 
 The mark is **not** suppressed when the screen behind it changes. Detecting that would mean
 holding the freeze frame alive for the whole reading, which the pipeline goes out of its way

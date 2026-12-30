@@ -131,8 +131,7 @@ The text normalisation logic is pure and runs anywhere:
 dotnet test tests/TextCleaner.Tests
 ```
 
-Everything else needs Windows. Four CLI modes drive the risky parts without the
-interactive loop:
+These CLI checks need Windows but don't require the interactive selection loop:
 
 ```bash
 SelectAndRead.exe --ocr-file image.png
@@ -160,6 +159,22 @@ fixtures in one step — see [Deploying to the test VM](#deploying-to-the-test-v
 [fixtures README](tests/fixtures/README.md) for how to run them all. Every expectation is
 now measured output from Windows 11, not a prediction.
 
+### If you hear the reading but see no word marks
+
+Run these in PowerShell with the Start menu closed, using the updated build:
+
+```powershell
+$app = "$env:LOCALAPPDATA\Programs\SelectAndRead\SelectAndRead.exe"
+& $app --speak "One two three four five" | Out-Host
+& $app --highlight-metrics --desktop | Out-Host
+```
+
+The first test speaks but doesn't draw. Check that `highlight enabled` is `True` and
+both `word cues` and `word transitions` are nonzero. If there are no cues, try a different
+Windows voice in Settings. The second test draws without speaking and compares the actual
+desktop pixels with the expected mark. `placed` and `inverted` should both be `True`.
+Neither test saves a screenshot or sends anything to the cloud.
+
 ### Manual checklist
 
 Still unverified — the VM cannot provide these.
@@ -176,6 +191,8 @@ Still unverified — the VM cannot provide these.
 
 These are design decisions rather than open bugs; each is argued in the spec.
 
+- **Start can cover the word mark.** The app raises the mark above ordinary always-on-top
+  windows, but Windows can put shell surfaces such as Start above it. (SPEC 16.4)
 - **Protected content captures as black.** DRM-protected video is blocked from capture by
   the OS. The app reports "Capture failed" rather than reading nonsense. (SPEC 3.1)
 - **Multi-column text is reordered.** The engine reads the whole left column, then the

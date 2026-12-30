@@ -31,6 +31,7 @@ internal static class Native
     internal static extern bool GetCursorPos(out POINT lpPoint);
 
     // --- Window positioning -----------------------------------------------------
+    internal static readonly IntPtr HWND_TOPMOST = new(-1);
     internal const uint SWP_NOZORDER = 0x0004;
     internal const uint SWP_NOACTIVATE = 0x0010;
     internal const uint SWP_SHOWWINDOW = 0x0040;

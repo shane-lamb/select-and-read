@@ -111,7 +111,7 @@ internal static class Program
                     return SettingsMetrics(config);
 
                 case "--highlight-metrics":
-                    return HighlightMetrics();
+                    return HighlightMetrics(args.Contains("--desktop"));
 
                 case "--capture-to" when args.Length >= 2:
                     return CaptureTo(args[1]);
@@ -134,7 +134,8 @@ internal static class Program
                         "                                        read it locally, logging each word marked;\n" +
                         "                                        --overlay also draws the real mark on screen\n" +
                         "  SelectAndRead --settings-metrics       check the dialog fits the screen\n" +
-                        "  SelectAndRead --highlight-metrics      check the word mark's shape and position");
+                        "  SelectAndRead --highlight-metrics [--desktop]\n" +
+                        "                                        check the mark, optionally over a topmost window");
                     return 2;
             }
         }
@@ -155,6 +156,9 @@ internal static class Program
         }
 
         using var bitmap = new Bitmap(path);
+        // Unlike the tray, continue even when the blank check would suppress OCR: the
+        // combination of a 'blank' result and recognised text is precisely the bug to spot.
+        Console.Error.WriteLine($"[blank: {ScreenCapture.LooksBlank(bitmap)}]");
         var result = ocr.RecognizeDetailedAsync(bitmap, config.UpscaleBeforeOcr)
                         .GetAwaiter().GetResult();
 
@@ -238,7 +242,13 @@ internal static class Program
     {
         using var speech = new SpeechService();
         speech.ApplySettings(config);
+        Console.WriteLine($"voice: {speech.VoiceName}");
+        Console.WriteLine($"highlight enabled: {config.HighlightWhileReading}");
+        var marks = 0;
+        speech.WordSpoken += cue => { if (cue is not null) Interlocked.Increment(ref marks); };
         speech.SpeakAsync(text, CancellationToken.None).GetAwaiter().GetResult();
+        Console.WriteLine($"word cues: {speech.WordCueCount}");
+        Console.WriteLine($"word transitions: {marks}");
         return 0;
     }
 
@@ -713,10 +723,10 @@ internal static class Program
     /// paints the mark into a bitmap and compares it, pixel for pixel, against the negative
     /// of what it was given.
     ///
-    /// Runs under `prlctl exec` in session 0, where nothing can be drawn to a screen. The
-    /// mark is asked to print itself instead, which needs only its own window.
+    /// By default the mark prints itself, so this works even without an interactive
+    /// desktop. --desktop checks actual visibility over a competing topmost window.
     /// </summary>
-    private static int HighlightMetrics()
+    private static int HighlightMetrics(bool desktop)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -741,6 +751,18 @@ internal static class Program
 
         using var overlay = new HighlightOverlay();
         overlay.SetSource(source, origin);
+
+        // Put a different topmost window above an already visible mark between words.
+        // Another overlay is a convenient non-activating window with known, different pixels.
+        using var competitor = desktop ? new HighlightOverlay() : null;
+        if (competitor is not null)
+        {
+            overlay.Show(new Rectangle(10, 25, 20, 20));
+            using var black = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppRgb);
+            competitor.SetSource(black, origin);
+            competitor.Show(word);
+            Application.DoEvents();
+        }
         overlay.Show(word);
 
         // Let the positioning settle before reading it back.
@@ -774,10 +796,19 @@ internal static class Program
             return 1;
         }
 
-        // Printed rather than screenshotted: the pixels are the point, and asking the window
-        // for them works in a session that has no screen to photograph.
+        // DrawToBitmap works without a desktop, but also passes for an obscured window.
         using var painted = new Bitmap(window.Width, window.Height, PixelFormat.Format32bppRgb);
-        overlay.DrawToBitmap(painted, new Rectangle(0, 0, window.Width, window.Height));
+        if (desktop)
+        {
+            Thread.Sleep(150); // let the desktop compositor present the move
+            using var frame = ScreenCapture.CaptureScreen(screen);
+            using var g = Graphics.FromImage(painted);
+            g.DrawImageUnscaled(frame, -window.X, -window.Y);
+        }
+        else
+        {
+            overlay.DrawToBitmap(painted, new Rectangle(0, 0, window.Width, window.Height));
+        }
 
         var wrong = 0;
         Point? first = null;

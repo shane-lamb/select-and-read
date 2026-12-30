@@ -12,3 +12,5 @@ for %%f in (*.png) do (
     echo.
   )
 )
+echo ===== capture blank check
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\sar-test\check-blank.ps1
